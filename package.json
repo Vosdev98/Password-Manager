@@ -1,0 +1,28 @@
+{
+  "name": "vault-pm",
+  "version": "1.0.0",
+  "description": "A local-first, zero-knowledge, zero-dependency password manager. Open source, offline by default.",
+  "type": "module",
+  "bin": {
+    "pm": "src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "serve": "node src/cli.js serve",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "password-manager",
+    "vault",
+    "encryption",
+    "aes-256-gcm",
+    "scrypt",
+    "offline",
+    "cli"
+  ],
+  "license": "MIT",
+  "dependencies": {}
+}

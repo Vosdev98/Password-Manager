@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="popup.css" />
+  <title>vault-pm</title>
+</head>
+<body>
+  <header>
+    <span class="brand">🔒 vault-pm</span>
+    <button id="lockBtn" class="ghost" hidden>Lock</button>
+  </header>
+
+  <!-- Save prompt (shown when a login was captured) -->
+  <section id="pending" class="banner" hidden>
+    <div id="pendingText"></div>
+    <div class="row">
+      <button id="pendingSave" class="primary sm">Save</button>
+      <button id="pendingDismiss" class="ghost sm">Dismiss</button>
+    </div>
+  </section>
+
+  <!-- Locked / setup screen -->
+  <section id="lockScreen" hidden>
+    <p id="lockMsg" class="muted"></p>
+    <input id="masterPw" type="password" placeholder="Master password" autocomplete="off" />
+    <input id="masterPw2" type="password" placeholder="Confirm master password" autocomplete="off" hidden />
+    <button id="unlockBtn" class="primary block">Unlock</button>
+    <p id="lockErr" class="err" hidden></p>
+  </section>
+
+  <!-- Unlocked / list screen -->
+  <section id="mainScreen" hidden>
+    <div class="toolbar">
+      <input id="search" placeholder="Search…" autocomplete="off" />
+      <button id="addBtn" class="primary sm" title="Add">+</button>
+    </div>
+    <div id="list"></div>
+    <div class="footer">
+      <button id="auditBtn" class="ghost sm">Audit</button>
+      <button id="genBtn" class="ghost sm">Generate</button>
+      <button id="syncBtn" class="ghost sm">Sync</button>
+    </div>
+  </section>
+
+  <!-- Detail / edit / add form -->
+  <section id="formScreen" hidden>
+    <div class="toolbar">
+      <button id="backBtn" class="ghost sm">‹ Back</button>
+      <span id="formTitle" class="ttl"></span>
+    </div>
+    <label>Name <input id="f_name" /></label>
+    <label>Username <input id="f_username" autocomplete="off" /></label>
+    <label>Password
+      <span class="pwrow">
+        <input id="f_password" type="password" autocomplete="off" />
+        <button id="f_reveal" class="ghost sm" type="button">👁</button>
+        <button id="f_gen" class="ghost sm" type="button">⚙</button>
+      </span>
+    </label>
+    <label>URL <input id="f_url" /></label>
+    <label>Notes <textarea id="f_notes"></textarea></label>
+    <div class="row">
+      <button id="saveBtn" class="primary">Save</button>
+      <button id="fillBtn" class="ghost" hidden>Autofill this tab</button>
+      <button id="delBtn" class="danger" hidden>Delete</button>
+    </div>
+    <p id="formErr" class="err" hidden></p>
+  </section>
+
+  <!-- Audit result -->
+  <section id="auditScreen" hidden>
+    <div class="toolbar"><button id="auditBack" class="ghost sm">‹ Back</button><span class="ttl">Audit</span></div>
+    <div id="auditBody"></div>
+  </section>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

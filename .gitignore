@@ -1,0 +1,26 @@
+# NEVER commit the vault or session — they hold your encrypted secrets and live keys.
+*.vault
+vault.json
+vault.*.json
+session.json
+.pm/
+/vault/
+*.backup.json
+export-*.json
+sync.json
+
+# test/scratch artifacts
+.smoketest/
+.sync*/
+.tok*
+
+# Node
+node_modules/
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
