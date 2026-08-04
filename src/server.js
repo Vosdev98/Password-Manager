@@ -20,6 +20,7 @@ import {
   vaultExists,
   loadVault,
   saveVault,
+  createVault,
   unlockWithPassword,
   decryptItems,
   addItem,
@@ -30,6 +31,11 @@ import { resolveDek } from './session.js';
 import { generatePassword, generatePassphrase } from './generator.js';
 import { importItems } from './import.js';
 import { b64, sessionTtl } from './util.js';
+
+// Floor for a master password created through the UI. The CLI only forbids an
+// empty one, but there is no reason to let the one-shot first-run screen set
+// something trivially guessable.
+const MIN_MASTER_LEN = 8;
 
 export async function startServer(flags = {}) {
   const port = parseInt(flags.port || process.env.PM_PORT || '8710', 10);
@@ -142,6 +148,24 @@ async function handleApi(req, res, state) {
   state.lastActivity = Date.now();
   const url = new URL(req.url, 'http://127.0.0.1');
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
+
+  // ---- first run: create the vault (allowed while locked, once) ----
+  // The app is launched by double-clicking an icon, so there is no terminal to
+  // run "pm init" in — the very first launch has to be able to create a vault.
+  // Refuses outright if one already exists: overwriting is destructive and
+  // stays a deliberate CLI-only act (pm init --force).
+  if (req.method === 'POST' && parts[1] === 'init') {
+    if (vaultExists()) return sendJson(res, 409, { error: 'a vault already exists on this machine' });
+    const body = await readBody(req);
+    const pw = String(body.password || '');
+    if (pw.length < MIN_MASTER_LEN) {
+      return sendJson(res, 400, { error: `master password must be at least ${MIN_MASTER_LEN} characters` });
+    }
+    const { dek } = createVault(pw);
+    state.dek = dek;
+    state.fails = 0;
+    return sendJson(res, 201, { created: true, unlocked: true });
+  }
 
   // ---- unlock / lock / status (allowed while locked) ----
   if (req.method === 'POST' && parts[1] === 'unlock') {
@@ -281,11 +305,14 @@ const PAGE = `<!doctype html>
 <style>
   :root { color-scheme: dark; --bg:#15171c; --panel:#1e2128; --line:#2c3039; --fg:#e7e9ee; --mut:#8b90a0; --acc:#5b8def; --danger:#e05563; --ok:#4fbf7b; }
   * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; align-items:center; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); }
+  html, body { height:100%; }
+  body { margin:0; font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; }
+  header { flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); }
   header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.3px; }
   header .status { margin-left:auto; color:var(--mut); font-size:13px; display:flex; gap:10px; align-items:center; }
-  main { display:grid; grid-template-columns:300px 1fr; height:calc(100vh - 49px); }
+  /* fill whatever the header leaves; a hard-coded header height was off by a
+     pixel at some font sizes and put a scrollbar on the whole window */
+  main { display:grid; grid-template-columns:300px 1fr; flex:1 1 auto; min-height:0; }
   #left { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
   #search { margin:12px; padding:9px 11px; background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--fg); }
   #list { overflow:auto; flex:1; }
@@ -308,10 +335,12 @@ const PAGE = `<!doctype html>
   .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   .muted { color:var(--mut); }
   .pill { font-size:12px; color:var(--mut); }
-  #lock { max-width:360px; margin:12vh auto; text-align:center; padding:0 20px; }
-  #lock h2 { font-weight:600; }
-  #lock input { margin:14px 0; text-align:center; }
-  #lockErr { color:var(--danger); font-size:14px; min-height:18px; }
+  #lock, #setup { max-width:360px; margin:12vh auto; text-align:center; padding:0 20px; }
+  #lock h2, #setup h2 { font-weight:600; }
+  #lock input, #setup input { margin:14px 0 0; text-align:center; }
+  #setup button { margin-top:14px; }
+  #lockErr, #setupErr { color:var(--danger); font-size:14px; min-height:18px; }
+  #setup .warn { color:var(--fg); background:#2a2320; border:1px solid #43323a; border-radius:8px; padding:10px 12px; font-size:13px; text-align:left; }
   .hide { display:none !important; }
 </style>
 </head>
@@ -321,7 +350,17 @@ const PAGE = `<!doctype html>
   <span class="status"><span id="statusText">…</span><button id="lockBtn" class="hide">Lock</button></span>
 </header>
 
-<section id="lock">
+<section id="setup" class="hide">
+  <h2>Create your vault</h2>
+  <p class="muted">Nothing is stored on this machine yet. Choose a master password to create your vault.</p>
+  <p class="warn">This password is the <strong>only</strong> thing that can decrypt your vault. It is never stored anywhere and <strong>cannot be recovered</strong> — write it down somewhere safe before you continue.</p>
+  <input id="newMaster" type="password" placeholder="Master password" autocomplete="new-password" />
+  <input id="newMaster2" type="password" placeholder="Confirm master password" autocomplete="new-password" />
+  <button id="createBtn" class="primary" style="width:100%">Create vault</button>
+  <p id="setupErr"></p>
+</section>
+
+<section id="lock" class="hide">
   <h2>Unlock your vault</h2>
   <p class="muted">Enter your master password. It stays on this machine.</p>
   <input id="master" type="password" placeholder="Master password" autocomplete="off" autofocus />
@@ -351,10 +390,27 @@ let items = [], selId = null, filter = "";
 async function boot() {
   const st = await api("/status");
   if (st.unlocked) { showApp(); await refresh(); }
+  else if (!st.hasVault) showSetup();   // first run — no vault on this machine yet
   else showLock();
 }
-function showLock() { $("lock").classList.remove("hide"); $("app").classList.add("hide"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "locked"; $("master").focus(); }
-function showApp() { $("lock").classList.add("hide"); $("app").classList.remove("hide"); $("lockBtn").classList.remove("hide"); $("statusText").textContent = "unlocked · local only"; }
+function only(id) { for (const s of ["setup","lock","app"]) $(s).classList.toggle("hide", s !== id); }
+function showSetup() { only("setup"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "first run"; $("newMaster").focus(); }
+function showLock() { only("lock"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "locked"; $("master").focus(); }
+function showApp() { only("app"); $("lockBtn").classList.remove("hide"); $("statusText").textContent = "unlocked · local only"; }
+
+async function doCreate() {
+  const a = $("newMaster").value, b = $("newMaster2").value;
+  $("setupErr").textContent = "";
+  if (a.length < 8) { $("setupErr").textContent = "use at least 8 characters"; return; }
+  if (a !== b) { $("setupErr").textContent = "the two entries do not match"; return; }
+  try {
+    await api("/init", { method:"POST", body: JSON.stringify({ password: a }) });
+    $("newMaster").value = ""; $("newMaster2").value = "";
+    showApp(); await refresh();
+  } catch(e) { $("setupErr").textContent = e.message; }
+}
+$("createBtn").addEventListener("click", doCreate);
+for (const id of ["newMaster","newMaster2"]) $(id).addEventListener("keydown", e => { if (e.key === "Enter") doCreate(); });
 
 async function doUnlock() {
   $("lockErr").textContent = "";
