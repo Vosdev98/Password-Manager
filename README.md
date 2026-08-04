@@ -4,6 +4,7 @@ A local-first, **zero-knowledge**, **zero-dependency** password manager — an o
 
 | Component | What it is | Status |
 |---|---|---|
+| **Desktop app** (Vault PM) | Installable Windows app — double-click an icon, no terminal | ✅ Done — see [Install the desktop app](#install-the-desktop-app-windows) |
 | **CLI** (`pm`) | Terminal password manager for Windows/macOS/Linux | ✅ Done |
 | **Web UI** (`pm serve`) | Local browser interface, like the Bitwarden web vault | ✅ Done |
 | **Chrome extension** | Replaces Chrome's built-in manager: autofill + save | ✅ Done |
@@ -27,6 +28,43 @@ Because all parts use the **same vault format** (proven byte-for-byte compatible
 **What it does *not* protect against:** malware already running as you with the vault unlocked, a keylogger capturing your master password, or someone with your live session token before it expires. Lock when you step away.
 
 The full threat model, per-component hardening (from an adversarial security review), and accepted limitations are in **[SECURITY.md](SECURITY.md)**.
+
+---
+
+## Install the desktop app (Windows)
+
+Double-click **`install\Install Vault PM.bat`**. No administrator rights, no terminal.
+
+That gives you a normal Windows app: a Start Menu entry and desktop icon, its own
+window (no browser, no address bar, no tabs), and an entry in Add/Remove Programs.
+Launch it and it walks you through creating your vault on first run.
+
+**What gets installed** — everything under `%LOCALAPPDATA%\Programs\Vault PM`, about
+89 MB, nothing outside your user profile:
+
+| | |
+|---|---|
+| `VaultPM.exe` | the native window (C#/WinForms hosting a WebView2 view) |
+| `app\` | the vault program — the same `src/` the CLI runs |
+| `runtime\node.exe` | a private copy of Node, so the app survives Node being upgraded or removed |
+| `*.dll` | Microsoft's signed WebView2 assemblies |
+
+**How it runs.** The app starts `pm serve` on a loopback port with no console window,
+inside a Win32 Job Object so the server can never outlive the window — closing the app
+(or killing it) takes the server down with it, rather than leaving an unlocked key in
+memory. The window is pinned to that one loopback origin: it will not follow a link,
+open a popup, or render any other page, and Edge's own password-saving and autofill are
+switched off inside it.
+
+**Your vault is separate from the install.** It lives at `%USERPROFILE%\.pm\vault.json`
+and the uninstaller never touches it — uninstalling removes the app and leaves your
+passwords where they are.
+
+To rebuild the app from source: `powershell -File desktop\build.ps1` (fetches the
+WebView2 assemblies from nuget.org against a pinned version and published hash, verifies
+their Microsoft signature, then compiles with the C# compiler that ships with Windows —
+there is no SDK to install). To remove it: Add/Remove Programs, or run
+`install\Uninstall.ps1`.
 
 ---
 
