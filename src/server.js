@@ -30,7 +30,9 @@ import {
 import { resolveDek } from './session.js';
 import { generatePassword, generatePassphrase } from './generator.js';
 import { importItems } from './import.js';
-import { startBrowserLink, loadSyncConfig, saveSyncConfig } from './sync-server.js';
+import {
+  startBrowserLinkOnce, startDeviceLink, joinVault, hasPeer, runSync, loadSyncConfig, saveSyncConfig,
+} from './sync-server.js';
 import { b64, sessionTtl } from './util.js';
 
 // Floor for a master password created through the UI. The CLI only forbids an
@@ -63,18 +65,25 @@ export async function startServer(flags = {}) {
   }, 15000);
   if (idleTimer.unref) idleTimer.unref();
 
-  // The hub for the Chrome extension runs only once the user has asked for it.
-  let linking = null;
-  state.browserLink = () => {
-    linking ??= startBrowserLink().catch((e) => {
-      linking = null; // allow another try
-      throw e;
-    });
-    return linking;
+  // The hub and the Tailscale link run only once the user has asked for them.
+  const cfg = loadSyncConfig();
+  const warn = (e) => process.stderr.write(`sync: ${e.message}\n`);
+  if (cfg.devices) startDeviceLink().catch(warn);
+  else if (cfg.browser) startBrowserLinkOnce().catch(warn);
+
+  // If this computer joined a vault on another one, keep the two in step.
+  // One sync at a time; a request made meanwhile gets a fresh run afterwards.
+  let running = null;
+  let again = null;
+  state.sync = () => {
+    if (!hasPeer() || !vaultExists()) return Promise.resolve({ connected: false });
+    const run = () => runSync().then(() => ({ connected: true, ok: true }), (e) => ({ connected: true, ok: false, error: e.message }));
+    if (!running) return (running = run().finally(() => (running = null)));
+    return (again ??= running.then(() => { again = null; return state.sync(); }));
   };
-  if (loadSyncConfig().browser) {
-    state.browserLink().catch((e) => process.stderr.write(`browser link: ${e.message}\n`));
-  }
+  state.sync();
+  const syncTimer = setInterval(() => state.sync(), 60000);
+  if (syncTimer.unref) syncTimer.unref();
 
   const handler = (req, res) => {
     if (!hostAllowed(req.headers.host)) {
@@ -181,6 +190,20 @@ async function handleApi(req, res, state) {
     return sendJson(res, 201, { created: true, unlocked: true });
   }
 
+  // ---- share the vault of another computer (first run, or while unlocked) ----
+  if (req.method === 'POST' && parts[1] === 'join') {
+    const { code } = await readBody(req);
+    if (vaultExists() && !state.dek) return sendJson(res, 401, { error: 'locked' });
+    try {
+      await joinVault(code);
+    } catch (e) {
+      return sendJson(res, 400, { error: e.message });
+    }
+    if (state.dek) state.dek.fill(0);
+    state.dek = null; // unlock again, with the shared vault's master password
+    return sendJson(res, 200, { joined: true });
+  }
+
   // ---- unlock / lock / status (allowed while locked) ----
   if (req.method === 'POST' && parts[1] === 'unlock') {
     const body = await readBody(req);
@@ -222,10 +245,16 @@ async function handleApi(req, res, state) {
 
   // Start the loopback hub and hand over the code to paste in the extension.
   if (req.method === 'POST' && parts[1] === 'browser-link') {
-    const { code } = await state.browserLink();
+    const { code } = await startBrowserLinkOnce();
     saveSyncConfig({ ...loadSyncConfig(), browser: true });
     return sendJson(res, 200, { code });
   }
+  if (req.method === 'POST' && parts[1] === 'device-link') {
+    const { code } = await startDeviceLink();
+    saveSyncConfig({ ...loadSyncConfig(), devices: true });
+    return sendJson(res, 200, { code });
+  }
+  if (req.method === 'POST' && parts[1] === 'sync') return sendJson(res, 200, await state.sync());
 
   if (req.method === 'POST' && parts[1] === 'import') {
     const body = await readBody(req);
@@ -243,6 +272,7 @@ async function handleApi(req, res, state) {
       n++;
     }
     saveVault(vault);
+    state.sync();
     return sendJson(res, 200, { imported: n });
   }
 
@@ -265,6 +295,7 @@ async function handleApi(req, res, state) {
       const vault = loadVault();
       const deleted = ids.filter((x) => removeItem(vault, x)).length;
       if (deleted) saveVault(vault);
+      state.sync();
       return sendJson(res, 200, { deleted });
     }
     if (req.method === 'POST' && !id) {
@@ -273,6 +304,7 @@ async function handleApi(req, res, state) {
       if (!body.name) return sendJson(res, 400, { error: 'name required' });
       const item = addItem(vault, dek, body);
       saveVault(vault);
+      state.sync();
       return sendJson(res, 201, item);
     }
     if (req.method === 'PUT' && id) {
@@ -280,12 +312,14 @@ async function handleApi(req, res, state) {
       const vault = loadVault();
       const item = updateItem(vault, dek, id, body);
       saveVault(vault);
+      state.sync();
       return sendJson(res, 200, item);
     }
     if (req.method === 'DELETE' && id) {
       const vault = loadVault();
       const ok = removeItem(vault, id);
       saveVault(vault);
+      state.sync();
       return sendJson(res, ok ? 200 : 404, { ok });
     }
   }
@@ -372,9 +406,11 @@ const PAGE = `<!doctype html>
   .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   .muted { color:var(--mut); }
   .pill { font-size:12px; color:var(--mut); }
-  #lock, #setup { max-width:360px; margin:12vh auto; text-align:center; padding:0 20px; }
+  #setup { flex:0 1 auto; overflow:auto; }
+  #lock, #setup { max-width:360px; margin:8vh auto; text-align:center; padding:0 20px; }
   #lock h2, #setup h2 { font-weight:600; }
   #lock input, #setup input { margin:14px 0 0; text-align:center; }
+  #setup { margin:20px auto !important; }
   #setup button { margin-top:14px; }
   #lockErr, #setupErr { color:var(--danger); font-size:14px; min-height:18px; }
   #setup .warn { color:var(--fg); background:#2a2320; border:1px solid #43323a; border-radius:8px; padding:10px 12px; font-size:13px; text-align:left; }
@@ -395,6 +431,10 @@ const PAGE = `<!doctype html>
   <input id="newMaster2" type="password" placeholder="Confirm master password" autocomplete="new-password" />
   <button id="createBtn" class="primary" style="width:100%">Create vault</button>
   <p id="setupErr"></p>
+  <p class="muted" style="border-top:1px solid var(--line);padding-top:18px">Already use Vault PM on another computer? Open Connect devices there and paste the code here to share the same vault.</p>
+  <input id="joinCode" type="password" placeholder="Connection code" autocomplete="off" />
+  <button id="joinBtn" style="width:100%">Connect to that vault</button>
+  <p id="joinErr" style="color:var(--danger);font-size:14px"></p>
 </section>
 
 <section id="lock" class="hide">
@@ -457,9 +497,28 @@ async function doCreate() {
 $("createBtn").addEventListener("click", doCreate);
 for (const id of ["newMaster","newMaster2"]) $(id).addEventListener("keydown", e => { if (e.key === "Enter") doCreate(); });
 
+async function join(input, err) {
+  err.textContent = "";
+  try { await api("/join", { method:"POST", body: JSON.stringify({ code: input.value }) }); }
+  catch(e) { err.textContent = e.message; return; }
+  input.value = ""; items = []; selId = null; setPicking(false); $("right").textContent = "";
+  showLock(); $("lockErr").textContent = "Connected. Unlock with the master password from your other computer.";
+}
+$("joinBtn").addEventListener("click", () => join($("joinCode"), $("joinErr")));
+$("joinCode").addEventListener("keydown", e => { if (e.key === "Enter") $("joinBtn").click(); });
+
+// Ask for a sync with the other computer, then show whatever it brought.
+async function pull() {
+  if ($("app").classList.contains("hide")) return;
+  const s = await api("/sync", { method:"POST" });
+  if ($("app").classList.contains("hide")) return;
+  if (s.connected) { $("statusText").textContent = s.ok ? "unlocked · synced" : "unlocked · other computer offline"; $("statusText").title = s.error || ""; }
+  await refresh();
+}
+
 async function doUnlock() {
   $("lockErr").textContent = "";
-  try { await api("/unlock", { method:"POST", body: JSON.stringify({ password: $("master").value }) }); $("master").value=""; showApp(); await refresh(); }
+  try { await api("/unlock", { method:"POST", body: JSON.stringify({ password: $("master").value }) }); $("master").value=""; showApp(); await refresh(); pull().catch(()=>{}); }
   catch(e) { $("lockErr").textContent = e.message; }
 }
 $("unlockBtn").addEventListener("click", doUnlock);
@@ -528,6 +587,7 @@ function renderList() {
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"+ Add item", onclick:()=>showEdit(null) }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"⇪ Import passwords", onclick:showImport }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"🔗 Connect browser", onclick:guard(showConnect) }));
+  list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"📱 Connect devices", onclick:guard(showDevices) }));
   list.scrollTop = top;
   // never replace an open form: it may hold an unsaved generated password
   if (!shown.length && !items.length && !$("right").querySelector("input,textarea")) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
@@ -629,7 +689,33 @@ async function showConnect() {
   r.append(el("p", { className:"muted", textContent:"The extension unlocks with this vault's master password. Changes sync both ways while this app is open. Keep the code private: it does not reveal passwords, but whoever has it can change or delete items from this PC." }));
 }
 // Pick up logins saved in Chrome when the user comes back to this window.
-window.addEventListener("focus", () => { if (!$("app").classList.contains("hide")) refresh().catch(()=>{}); });
+window.addEventListener("focus", () => { pull().catch(()=>{}); });
+
+async function showDevices() {
+  selId = null; renderList();
+  const r = $("right"); r.textContent = "";
+  r.append(el("h2", { textContent:"Connect your other devices", style:"margin:0 0 6px" }));
+  r.append(el("p", { className:"muted", textContent:"Uses your private Tailscale network. Tailscale must be on for both devices. This computer holds the main copy, so keep Vault PM open here for the others to sync." }));
+  const out = el("div");
+  const show = el("button", { className:"primary", textContent:"Show a code for another device" });
+  show.onclick = guard(async () => {
+    show.disabled = true;
+    try {
+      const { code } = await api("/device-link", { method:"POST" });
+      const val = el("div", { className:"val" });
+      val.append(el("input", { type:"text", readOnly:true, value:code, className:"mono" }), copyBtn(code));
+      out.textContent = ""; out.append(el("div", { className:"field", style:"margin-top:14px" }, [val]));
+      out.append(el("p", { className:"muted", textContent:"On the other device, choose Connect instead of creating a vault, paste this code, and unlock with this vault's master password. Keep the code private: it does not reveal passwords, but a device on your Tailscale network that has it can change or delete items." }));
+    } finally { show.disabled = false; }
+  });
+  r.append(el("div", { className:"bar" }, [show]), out);
+  r.append(el("p", { className:"muted", textContent:"Or make this computer share the vault of another one:", style:"margin-top:26px" }));
+  const code = el("input", { type:"password", placeholder:"Connection code", autocomplete:"off" });
+  const err = el("p", { style:"color:var(--danger);font-size:14px" });
+  const val = el("div", { className:"val" });
+  val.append(code, el("button", { textContent:"Connect", onclick:() => join(code, err) }));
+  r.append(el("div", { className:"field" }, [val]), err);
+}
 
 async function del(item) {
   if (!confirm('Delete "'+item.name+'"? This cannot be undone.')) return;

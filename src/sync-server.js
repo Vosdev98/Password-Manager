@@ -19,7 +19,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { loadVault, saveVault, normalizeVault } from './vault.js';
+import { execFile } from 'node:child_process';
+import { loadVault, saveVault, normalizeVault, vaultExists } from './vault.js';
 import { mergeVaults, mergeSummary } from './sync.js';
 import { baseDir, ensureBaseDir, writeFileAtomic, b64 } from './util.js';
 
@@ -161,6 +162,96 @@ export async function startBrowserLink() {
   }
 }
 
+// --- other devices, over Tailscale ------------------------------------------
+const TAILSCALE = {
+  win32: ['C:\\Program Files\\Tailscale\\tailscale.exe'],
+  darwin: ['/Applications/Tailscale.app/Contents/MacOS/Tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale'],
+}[process.platform] || ['/usr/bin/tailscale'];
+
+function tailscale(...args) {
+  const bin = TAILSCALE.find((p) => fs.existsSync(p));
+  if (!bin) throw new Error('Tailscale is not installed on this computer');
+  return new Promise((resolve, reject) =>
+    execFile(bin, args, { timeout: 15000, windowsHide: true }, (e, out, err) =>
+      e ? reject(new Error('Tailscale said: ' + (String(err || out).trim().split('\n')[0] || e.message))) : resolve(out)
+    )
+  );
+}
+
+/**
+ * Let the user's own Tailscale devices reach the loopback hub. Tailscale does
+ * the listening ("serve", never "funnel", so tailnet only), which means this
+ * program never opens a network port and needs no firewall exception.
+ */
+export async function startDeviceLink() {
+  const { code } = await startBrowserLinkOnce();
+  const port = syncPort();
+  const ip = detectTailscaleIp();
+  if (!ip) throw new Error('Tailscale is not connected. Open Tailscale, sign in, and try again');
+  await tailscale('serve', '--bg', `--tcp=${port}`, `tcp://127.0.0.1:${port}`);
+  return { code: `http://${ip}:${port}#${code.split('#')[1]}` };
+}
+
+// One hub per process, shared by the browser and device links.
+let hub = null;
+export function startBrowserLinkOnce() {
+  hub ??= startBrowserLink().catch((e) => {
+    hub = null; // allow another try
+    throw e;
+  });
+  return hub;
+}
+
+function peer(cfg = loadSyncConfig()) {
+  return cfg.peer || { url: cfg.url, token: cfg.token };
+}
+
+/** True when this computer syncs with a hub on another one. */
+export function hasPeer() {
+  const p = peer();
+  return !!(p.url && p.token);
+}
+
+async function hubFetch(url, token, init = {}) {
+  let res;
+  try {
+    res = await fetch(`${url}/vault`, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    throw new Error('cannot reach the other computer. Check that Tailscale is on for both and Vault PM is open there');
+  }
+  if (res.status === 401) throw new Error('the other computer refused this code. Copy a new one from Connect devices');
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `sync failed: HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+/**
+ * Make this computer share the vault of the one that issued `code`. A vault
+ * created separately here has a different key and cannot be merged, so one that
+ * holds logins is refused rather than replaced. Pasting a code again for the
+ * same vault also picks up a master password changed on the other computer.
+ */
+export async function joinVault(code) {
+  const m = /^(https?:\/\/[^\s#/]+)\/?#(\S+)$/.exec(String(code || '').trim());
+  if (!m) throw new Error('that is not a connection code. Copy it from Connect devices on the other computer');
+  const [, url, token] = m;
+  const remote = await hubFetch(url, token);
+  if (!remote.vaultId || !remote.wrappedKey || !remote.kdf) throw new Error('the other computer sent an invalid vault');
+  normalizeVault(remote);
+  const local = vaultExists() ? loadVault() : null;
+  if (local && local.vaultId !== remote.vaultId && local.items.length)
+    throw new Error(`this computer has its own vault with ${local.items.length} login(s). Nothing was changed`);
+  const same = local && local.vaultId === remote.vaultId;
+  saveVault(same ? mergeVaults(remote, local) : remote);
+  saveSyncConfig({ ...loadSyncConfig(), peer: { url, token } });
+}
+
 export async function startSyncServer(flags = {}) {
   const port = syncPort(flags);
   const token = ensureToken(flags);
@@ -204,32 +295,21 @@ export async function startSyncServer(flags = {}) {
 // --- client ----------------------------------------------------------------
 export async function runSync(flags = {}) {
   const cfg = loadSyncConfig();
-  const url = (flags.url || process.env.PM_SYNC_URL || cfg.url || '').replace(/\/$/, '');
-  const token = flags.token || process.env.PM_SYNC_TOKEN || cfg.token;
+  const p = peer(cfg);
+  const url = (flags.url || process.env.PM_SYNC_URL || p.url || '').replace(/\/$/, '');
+  const token = flags.token || process.env.PM_SYNC_TOKEN || p.token;
   if (!url) throw new Error('no sync server configured — run "pm sync-config --url <url> --token <token>"');
   if (!token) throw new Error('no sync token — run "pm sync-config --token <token>" or set PM_SYNC_TOKEN');
 
+  const sent = loadVault();
+  const reply = await hubFetch(url, token, { method: 'POST', body: JSON.stringify(sent) });
+  // Merge the reply into the vault as it is NOW: something may have been saved
+  // here while the request was out. mergeVaults also refuses a foreign vault and
+  // always keeps this device's own key material (see the H1 note in sync.js).
   const local = loadVault();
-  const res = await fetch(`${url}/vault`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify(local),
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`sync failed: HTTP ${res.status} ${body}`);
-  }
-  const merged = await res.json();
-  // Defense in depth: never overwrite our vault with a foreign lineage.
-  if (merged.vaultId && local.vaultId && merged.vaultId !== local.vaultId)
-    throw new Error('server returned a different vault lineage — aborting');
-  // Sync must never change how THIS device unlocks: keep our own key material,
-  // no matter what the server returned (see the H1 note in sync.js).
-  merged.kdf = local.kdf;
-  merged.wrappedKey = local.wrappedKey;
-  merged.keyUpdatedAt = local.keyUpdatedAt;
-  saveVault(merged);
-  return mergeSummary(local, merged);
+  const merged = mergeVaults(local, normalizeVault(reply));
+  if (contentOf(merged) !== contentOf(local)) saveVault(merged);
+  return mergeSummary(sent, merged);
 }
 
 // --- helpers ---------------------------------------------------------------
