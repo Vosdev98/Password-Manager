@@ -36,3 +36,11 @@ vault-pm is a local-first, zero-knowledge password manager. This document states
 ## Reporting
 
 This is a personal open-source project. If you find an issue, open an issue or note it in the repo.
+
+## Keeping vaults out of git
+
+The vault lives in `~/.pm`, outside this repo. As a second line of defence, `.gitignore` blocks exports and vault copies, and the hooks in `.githooks/` refuse to commit or push files whose name or contents look like a vault, a password export or a sync token. Turn the hooks on once per clone:
+
+```
+git config core.hooksPath .githooks
+```
