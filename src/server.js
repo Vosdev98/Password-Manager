@@ -20,6 +20,7 @@ import {
   vaultExists,
   loadVault,
   saveVault,
+  createVault,
   unlockWithPassword,
   decryptItems,
   addItem,
@@ -29,7 +30,13 @@ import {
 import { resolveDek } from './session.js';
 import { generatePassword, generatePassphrase } from './generator.js';
 import { importItems } from './import.js';
+import { startBrowserLink, loadSyncConfig, saveSyncConfig } from './sync-server.js';
 import { b64, sessionTtl } from './util.js';
+
+// Floor for a master password created through the UI. The CLI only forbids an
+// empty one, but there is no reason to let the one-shot first-run screen set
+// something trivially guessable.
+const MIN_MASTER_LEN = 8;
 
 export async function startServer(flags = {}) {
   const port = parseInt(flags.port || process.env.PM_PORT || '8710', 10);
@@ -55,6 +62,19 @@ export async function startServer(flags = {}) {
     }
   }, 15000);
   if (idleTimer.unref) idleTimer.unref();
+
+  // The hub for the Chrome extension runs only once the user has asked for it.
+  let linking = null;
+  state.browserLink = () => {
+    linking ??= startBrowserLink().catch((e) => {
+      linking = null; // allow another try
+      throw e;
+    });
+    return linking;
+  };
+  if (loadSyncConfig().browser) {
+    state.browserLink().catch((e) => process.stderr.write(`browser link: ${e.message}\n`));
+  }
 
   const handler = (req, res) => {
     if (!hostAllowed(req.headers.host)) {
@@ -143,6 +163,24 @@ async function handleApi(req, res, state) {
   const url = new URL(req.url, 'http://127.0.0.1');
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
 
+  // ---- first run: create the vault (allowed while locked, once) ----
+  // The app is launched by double-clicking an icon, so there is no terminal to
+  // run "pm init" in — the very first launch has to be able to create a vault.
+  // Refuses outright if one already exists: overwriting is destructive and
+  // stays a deliberate CLI-only act (pm init --force).
+  if (req.method === 'POST' && parts[1] === 'init') {
+    if (vaultExists()) return sendJson(res, 409, { error: 'a vault already exists on this machine' });
+    const body = await readBody(req);
+    const pw = String(body.password || '');
+    if (pw.length < MIN_MASTER_LEN) {
+      return sendJson(res, 400, { error: `master password must be at least ${MIN_MASTER_LEN} characters` });
+    }
+    const { dek } = createVault(pw);
+    state.dek = dek;
+    state.fails = 0;
+    return sendJson(res, 201, { created: true, unlocked: true });
+  }
+
   // ---- unlock / lock / status (allowed while locked) ----
   if (req.method === 'POST' && parts[1] === 'unlock') {
     const body = await readBody(req);
@@ -182,6 +220,13 @@ async function handleApi(req, res, state) {
     return sendJson(res, 200, opts.passphrase ? generatePassphrase(opts) : generatePassword(opts));
   }
 
+  // Start the loopback hub and hand over the code to paste in the extension.
+  if (req.method === 'POST' && parts[1] === 'browser-link') {
+    const { code } = await state.browserLink();
+    saveSyncConfig({ ...loadSyncConfig(), browser: true });
+    return sendJson(res, 200, { code });
+  }
+
   if (req.method === 'POST' && parts[1] === 'import') {
     const body = await readBody(req);
     let parsed;
@@ -214,16 +259,16 @@ async function handleApi(req, res, state) {
       return item ? sendJson(res, 200, item) : sendJson(res, 404, { error: 'not found' });
     }
     if (req.method === 'POST' && !id) {
+      const body = await readBody(req); // before loadVault: a browser sync may land while we wait
       const vault = loadVault();
-      const body = await readBody(req);
       if (!body.name) return sendJson(res, 400, { error: 'name required' });
       const item = addItem(vault, dek, body);
       saveVault(vault);
       return sendJson(res, 201, item);
     }
     if (req.method === 'PUT' && id) {
-      const vault = loadVault();
       const body = await readBody(req);
+      const vault = loadVault();
       const item = updateItem(vault, dek, id, body);
       saveVault(vault);
       return sendJson(res, 200, item);
@@ -281,11 +326,14 @@ const PAGE = `<!doctype html>
 <style>
   :root { color-scheme: dark; --bg:#15171c; --panel:#1e2128; --line:#2c3039; --fg:#e7e9ee; --mut:#8b90a0; --acc:#5b8def; --danger:#e05563; --ok:#4fbf7b; }
   * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-  header { display:flex; align-items:center; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); }
+  html, body { height:100%; }
+  body { margin:0; font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; }
+  header { flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:12px 18px; border-bottom:1px solid var(--line); }
   header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.3px; }
   header .status { margin-left:auto; color:var(--mut); font-size:13px; display:flex; gap:10px; align-items:center; }
-  main { display:grid; grid-template-columns:300px 1fr; height:calc(100vh - 49px); }
+  /* fill whatever the header leaves; a hard-coded header height was off by a
+     pixel at some font sizes and put a scrollbar on the whole window */
+  main { display:grid; grid-template-columns:300px 1fr; flex:1 1 auto; min-height:0; }
   #left { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
   #search { margin:12px; padding:9px 11px; background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--fg); }
   #list { overflow:auto; flex:1; }
@@ -308,10 +356,12 @@ const PAGE = `<!doctype html>
   .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
   .muted { color:var(--mut); }
   .pill { font-size:12px; color:var(--mut); }
-  #lock { max-width:360px; margin:12vh auto; text-align:center; padding:0 20px; }
-  #lock h2 { font-weight:600; }
-  #lock input { margin:14px 0; text-align:center; }
-  #lockErr { color:var(--danger); font-size:14px; min-height:18px; }
+  #lock, #setup { max-width:360px; margin:12vh auto; text-align:center; padding:0 20px; }
+  #lock h2, #setup h2 { font-weight:600; }
+  #lock input, #setup input { margin:14px 0 0; text-align:center; }
+  #setup button { margin-top:14px; }
+  #lockErr, #setupErr { color:var(--danger); font-size:14px; min-height:18px; }
+  #setup .warn { color:var(--fg); background:#2a2320; border:1px solid #43323a; border-radius:8px; padding:10px 12px; font-size:13px; text-align:left; }
   .hide { display:none !important; }
 </style>
 </head>
@@ -321,7 +371,17 @@ const PAGE = `<!doctype html>
   <span class="status"><span id="statusText">…</span><button id="lockBtn" class="hide">Lock</button></span>
 </header>
 
-<section id="lock">
+<section id="setup" class="hide">
+  <h2>Create your vault</h2>
+  <p class="muted">Nothing is stored on this machine yet. Choose a master password to create your vault.</p>
+  <p class="warn">This password is the <strong>only</strong> thing that can decrypt your vault. It is never stored anywhere and <strong>cannot be recovered</strong> — write it down somewhere safe before you continue.</p>
+  <input id="newMaster" type="password" placeholder="Master password" autocomplete="new-password" />
+  <input id="newMaster2" type="password" placeholder="Confirm master password" autocomplete="new-password" />
+  <button id="createBtn" class="primary" style="width:100%">Create vault</button>
+  <p id="setupErr"></p>
+</section>
+
+<section id="lock" class="hide">
   <h2>Unlock your vault</h2>
   <p class="muted">Enter your master password. It stays on this machine.</p>
   <input id="master" type="password" placeholder="Master password" autocomplete="off" autofocus />
@@ -342,7 +402,7 @@ const TOKEN = "__PM_TOKEN__";
 const api = (path, opts={}) => fetch("/api"+path, {
   ...opts,
   headers: { "Content-Type":"application/json", "X-PM-Token":TOKEN, ...(opts.headers||{}) },
-}).then(async r => { const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||r.status); return j; });
+}).then(async r => { const j = await r.json().catch(()=>({})); if(!r.ok) { if (r.status===401 && j.error==="locked") autoLocked(); throw new Error(j.error||r.status); } return j; });
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props={}, kids=[]) => { const n=document.createElement(tag); Object.assign(n, props); for(const k of [].concat(kids)) if(k) n.append(k); return n; };
@@ -351,10 +411,34 @@ let items = [], selId = null, filter = "";
 async function boot() {
   const st = await api("/status");
   if (st.unlocked) { showApp(); await refresh(); }
+  else if (!st.hasVault) showSetup();   // first run — no vault on this machine yet
   else showLock();
 }
-function showLock() { $("lock").classList.remove("hide"); $("app").classList.add("hide"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "locked"; $("master").focus(); }
-function showApp() { $("lock").classList.add("hide"); $("app").classList.remove("hide"); $("lockBtn").classList.remove("hide"); $("statusText").textContent = "unlocked · local only"; }
+function only(id) { for (const s of ["setup","lock","app"]) $(s).classList.toggle("hide", s !== id); }
+function showSetup() { only("setup"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "first run"; $("newMaster").focus(); }
+function showLock() { only("lock"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "locked"; $("master").focus(); }
+// The server auto-locks when idle, and the page only learns of it when a request
+// is refused. Say so and ask for the master password. The right-hand pane is
+// left alone on purpose: an unsaved form (which may hold a freshly generated
+// password already used on a site) is still there after unlocking.
+function autoLocked() { showLock(); $("lockErr").textContent = "Locked after inactivity. Unlock to carry on where you left off."; }
+// Click handlers run unattended, so without this a failure is invisible.
+const guard = (fn) => async () => { try { await fn(); } catch(e) { if (e.message !== "locked") alert("That did not work: " + e.message); } };
+function showApp() { only("app"); $("lockBtn").classList.remove("hide"); $("statusText").textContent = "unlocked · local only"; }
+
+async function doCreate() {
+  const a = $("newMaster").value, b = $("newMaster2").value;
+  $("setupErr").textContent = "";
+  if (a.length < 8) { $("setupErr").textContent = "use at least 8 characters"; return; }
+  if (a !== b) { $("setupErr").textContent = "the two entries do not match"; return; }
+  try {
+    await api("/init", { method:"POST", body: JSON.stringify({ password: a }) });
+    $("newMaster").value = ""; $("newMaster2").value = "";
+    showApp(); await refresh();
+  } catch(e) { $("setupErr").textContent = e.message; }
+}
+$("createBtn").addEventListener("click", doCreate);
+for (const id of ["newMaster","newMaster2"]) $(id).addEventListener("keydown", e => { if (e.key === "Enter") doCreate(); });
 
 async function doUnlock() {
   $("lockErr").textContent = "";
@@ -363,7 +447,7 @@ async function doUnlock() {
 }
 $("unlockBtn").addEventListener("click", doUnlock);
 $("master").addEventListener("keydown", e => { if (e.key === "Enter") doUnlock(); });
-$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; showLock(); });
+$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; $("list").textContent=""; $("right").textContent=""; showLock(); });
 
 async function refresh() { items = await api("/items"); renderList(); }
 
@@ -380,7 +464,9 @@ function renderList() {
   }
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"+ Add item", onclick:()=>showEdit(null) }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"⇪ Import passwords", onclick:showImport }));
-  if (!shown.length && !items.length) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
+  list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"🔗 Connect browser", onclick:guard(showConnect) }));
+  // never replace an open form: it may hold an unsaved generated password
+  if (!shown.length && !items.length && !$("right").querySelector("input,textarea")) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
 }
 
 async function select(id) { selId = id; renderList(); showItem(await api("/items/"+id)); }
@@ -405,9 +491,10 @@ function showItem(item) {
     field.append(el("label", { textContent:f }));
     const val = el("div", { className:"val" });
     if (f==="password" || f==="totp") {
-      const span = el("span", { className:"mono", textContent:"••••••••", dataset:{ shown:"0" } });
+      const span = el("span", { className:"mono", textContent:"••••••••" });
+      let shown = false;
       const eye = el("button", { textContent:"Reveal" });
-      eye.onclick = () => { const on = span.dataset.shown==="1"; span.textContent = on ? "••••••••" : item[f]; span.dataset.shown = on?"0":"1"; eye.textContent = on?"Reveal":"Hide"; };
+      eye.onclick = () => { shown = !shown; span.textContent = shown ? item[f] : "••••••••"; eye.textContent = shown ? "Hide" : "Reveal"; };
       val.append(span, eye, copyBtn(item[f]));
     } else val.append(el("span", { className:"mono", textContent:item[f] }), copyBtn(item[f]));
     field.append(val); r.append(field);
@@ -427,18 +514,18 @@ function showEdit(item) {
     if (f==="password") {
       const val = el("div", { className:"val" });
       const gen = el("button", { textContent:"Generate" });
-      gen.onclick = async () => { const g = await api("/generate", { method:"POST", body: JSON.stringify({ length:20 }) }); input.value = g.password; };
+      gen.onclick = guard(async () => { const g = await api("/generate", { method:"POST", body: JSON.stringify({ length:20 }) }); input.value = g.password; });
       val.append(input, gen); field.append(val);
     } else field.append(input);
     r.append(field);
   }
   const bar = el("div", { className:"bar" });
-  bar.append(el("button", { className:"primary", textContent:"Save", onclick: async () => {
+  bar.append(el("button", { className:"primary", textContent:"Save", onclick: guard(async () => {
     const body = {}; for (const f in inputs) body[f] = inputs[f].value;
     if (!body.name) { alert("name is required"); return; }
     if (isNew) { const it = await api("/items", { method:"POST", body: JSON.stringify(body) }); await refresh(); select(it.id); }
     else { await api("/items/"+item.id, { method:"PUT", body: JSON.stringify(body) }); await refresh(); select(item.id); }
-  }}));
+  })}));
   bar.append(el("button", { textContent:"Cancel", onclick: () => item.id ? select(item.id) : ($("right").textContent="") }));
   r.append(bar);
 }
@@ -465,6 +552,20 @@ function showImport() {
   tip.append(document.createTextNode("Chrome: "), el("span", { className:"mono", textContent:"chrome://password-manager/settings" }), document.createTextNode(" → Export passwords → save the CSV → choose it above."));
   r.append(tip);
 }
+
+async function showConnect() {
+  const { code } = await api("/browser-link", { method:"POST" });
+  selId = null; renderList();
+  const r = $("right"); r.textContent = "";
+  r.append(el("h2", { textContent:"Connect the Chrome extension", style:"margin:0 0 6px" }));
+  r.append(el("p", { className:"muted", textContent:"Copy this code, open the vault-pm extension in Chrome, choose Connect to desktop app and paste it. You only do this once." }));
+  const val = el("div", { className:"val" });
+  val.append(el("input", { type:"text", readOnly:true, value:code, className:"mono" }), copyBtn(code));
+  r.append(el("div", { className:"field" }, [val]));
+  r.append(el("p", { className:"muted", textContent:"The extension unlocks with this vault's master password. Changes sync both ways while this app is open. Keep the code private: it does not reveal passwords, but whoever has it can change or delete items from this PC." }));
+}
+// Pick up logins saved in Chrome when the user comes back to this window.
+window.addEventListener("focus", () => { if (!$("app").classList.contains("hide")) refresh().catch(()=>{}); });
 
 async function del(item) {
   if (!confirm('Delete "'+item.name+'"? This cannot be undone.')) return;

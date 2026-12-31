@@ -65,16 +65,24 @@ function tokenMatches(provided, expected) {
 }
 
 // --- server ----------------------------------------------------------------
-export async function startSyncServer(flags = {}) {
-  const port = parseInt(flags.port || process.env.PM_SYNC_PORT || '8720', 10);
+function syncPort(flags = {}) {
+  return parseInt(flags.port || process.env.PM_SYNC_PORT || '8720', 10);
+}
+
+function ensureToken(flags = {}) {
   const cfg = loadSyncConfig();
   let token = flags.token || process.env.PM_SYNC_TOKEN || cfg.token;
   if (!token) {
     token = b64(crypto.randomBytes(32));
     saveSyncConfig({ ...cfg, token });
   }
+  return token;
+}
 
-  const handler = (req, res) => {
+// The two authenticated endpoints. Only ciphertext passes through here, so the
+// hub works the same whether or not the vault is unlocked.
+function syncHandler(token) {
+  return (req, res) => {
     const bearer = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '');
     if (!tokenMatches(bearer, token)) {
       return json(res, 401, { error: 'unauthorized' });
@@ -104,7 +112,8 @@ export async function startSyncServer(flags = {}) {
             return json(res, 409, { error: 'hub has no vault yet — run "pm init" on the hub first' });
           }
           const merged = mergeVaults(current, incoming);
-          saveVault(merged);
+          // The browser checks in every minute; only touch the file on a change.
+          if (contentOf(merged) !== contentOf(current)) saveVault(merged);
           return json(res, 200, merged);
         })
         .catch((e) => {
@@ -119,6 +128,43 @@ export async function startSyncServer(flags = {}) {
     }
     return json(res, 404, { error: 'not found' });
   };
+}
+
+const contentOf = (v) => JSON.stringify([v.items || [], v.tombstones || {}]);
+
+/**
+ * Loopback-only hub for the Chrome extension on this same machine, hosted by
+ * the desktop app. Returns the one-line code the user pastes into the extension.
+ * If the port is taken by another vault-pm hub using the same token (a second
+ * copy, or "pm sync-server"), that hub does the job and the code still works.
+ */
+export async function startBrowserLink() {
+  const port = syncPort();
+  const token = ensureToken();
+  const url = `http://127.0.0.1:${port}`;
+  const code = `${url}#${token}`;
+  const server = http.createServer(syncHandler(token));
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    return { code, server };
+  } catch (e) {
+    if (e.code !== 'EADDRINUSE') throw e;
+    const ours = await fetch(`${url}/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(2000),
+    }).then((r) => r.ok, () => false);
+    if (!ours) throw new Error(`port ${port} is in use by another program, so the browser cannot connect`);
+    return { code, server: null };
+  }
+}
+
+export async function startSyncServer(flags = {}) {
+  const port = syncPort(flags);
+  const token = ensureToken(flags);
+  const handler = syncHandler(token);
 
   const hosts = [];
   if (flags.host) hosts.push(flags.host);
