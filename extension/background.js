@@ -148,7 +148,12 @@ async function connectDesktop(code) {
     await lock(); // the old key does not open this vault
   }
   await chrome.storage.local.set({ pm_sync: c });
-  if (same) await syncNow();
+  if (same) {
+    // Reconnecting by hand is how a changed master password reaches this browser.
+    Object.assign(existing, { kdf: desktop.kdf, wrappedKey: desktop.wrappedKey, keyUpdatedAt: desktop.keyUpdatedAt });
+    await saveVault(existing);
+    await syncNow();
+  }
   return { connected: true };
 }
 
