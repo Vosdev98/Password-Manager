@@ -258,6 +258,15 @@ async function handleApi(req, res, state) {
       const item = decryptItems(loadVault(), dek).find((i) => i.id === id);
       return item ? sendJson(res, 200, item) : sendJson(res, 404, { error: 'not found' });
     }
+    // Bulk delete: one load and one save, so it either all happens or none does.
+    if (req.method === 'POST' && id === 'delete') {
+      const { ids } = await readBody(req);
+      if (!Array.isArray(ids) || !ids.length) return sendJson(res, 400, { error: 'nothing selected' });
+      const vault = loadVault();
+      const deleted = ids.filter((x) => removeItem(vault, x)).length;
+      if (deleted) saveVault(vault);
+      return sendJson(res, 200, { deleted });
+    }
     if (req.method === 'POST' && !id) {
       const body = await readBody(req); // before loadVault: a browser sync may land while we wait
       const vault = loadVault();
@@ -335,7 +344,14 @@ const PAGE = `<!doctype html>
      pixel at some font sizes and put a scrollbar on the whole window */
   main { display:grid; grid-template-columns:300px 1fr; flex:1 1 auto; min-height:0; }
   #left { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; }
-  #search { margin:12px; padding:9px 11px; background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--fg); }
+  #top { display:flex; gap:8px; margin:12px; }
+  #pickBar { display:flex; gap:8px; margin:0 12px 12px; align-items:center; }
+  #pickBar button { flex:1; padding:6px 8px; font-size:13px; }
+  button:disabled { opacity:.45; cursor:default; }
+  .row.pick { display:flex; gap:10px; align-items:center; }
+  .row.pick > div { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .row.pick input { width:auto; flex:none; pointer-events:none; }
+  #search { min-width:0; padding:9px 11px; background:var(--panel); border:1px solid var(--line); border-radius:8px; color:var(--fg); }
   #list { overflow:auto; flex:1; }
   .row { padding:10px 16px; cursor:pointer; border-bottom:1px solid var(--line); }
   .row:hover { background:var(--panel); }
@@ -391,7 +407,8 @@ const PAGE = `<!doctype html>
 
 <main id="app" class="hide">
   <div id="left">
-    <input id="search" placeholder="Search…" autocomplete="off" />
+    <div id="top"><input id="search" placeholder="Search…" autocomplete="off" /><button id="pickBtn">Select</button></div>
+    <div id="pickBar" class="hide"><button id="pickAll"></button><button id="pickDel" class="danger"></button></div>
     <div id="list"></div>
   </div>
   <div id="right"><p class="muted">Select an item, add one, or Import your passwords.</p></div>
@@ -447,24 +464,71 @@ async function doUnlock() {
 }
 $("unlockBtn").addEventListener("click", doUnlock);
 $("master").addEventListener("keydown", e => { if (e.key === "Enter") doUnlock(); });
-$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; $("list").textContent=""; $("right").textContent=""; showLock(); });
+$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; setPicking(false); $("list").textContent=""; $("right").textContent=""; showLock(); });
 
-async function refresh() { items = await api("/items"); renderList(); }
+async function refresh() {
+  items = await api("/items");
+  if (picked) { const ids = new Set(items.map(i => i.id)); for (const id of picked) if (!ids.has(id)) picked.delete(id); }
+  renderList();
+}
+
+// ---- select mode: tick several items, then delete them together ----
+let picked = null; // a Set of item ids while selecting, otherwise null
+function setPicking(on) { picked = on ? new Set() : null; $("pickBtn").textContent = on ? "Done" : "Select"; $("pickBar").classList.toggle("hide", !on); renderList(); }
+function shownItems() {
+  const f = filter.toLowerCase();
+  return items.filter(i => !f || \`\${i.name} \${i.username||""} \${i.url||""}\`.toLowerCase().includes(f));
+}
+function updatePickBar() {
+  if (!picked) return;
+  const shown = shownItems(), all = shown.length > 0 && shown.every(i => picked.has(i.id));
+  $("pickAll").textContent = (all ? "Untick " : "Tick ") + (filter ? "these " : "all ") + shown.length;
+  $("pickAll").disabled = !shown.length;
+  $("pickDel").textContent = "Delete " + picked.size;
+  $("pickDel").disabled = !picked.size;
+}
+$("pickBtn").addEventListener("click", () => setPicking(!picked));
+$("pickAll").addEventListener("click", () => {
+  const shown = shownItems(), all = shown.every(i => picked.has(i.id));
+  for (const i of shown) if (all) picked.delete(i.id); else picked.add(i.id);
+  renderList();
+});
+$("pickDel").addEventListener("click", guard(async () => {
+  // Ticks survive a change of search, so name what is going, not just a number.
+  const gone = items.filter(i => picked.has(i.id));
+  const names = gone.slice(0, 12).map(i => "  " + (i.name || "(unnamed)") + (i.username ? " (" + i.username + ")" : ""));
+  if (gone.length > 12) names.push("  and " + (gone.length - 12) + " more");
+  if (!gone.length || !confirm("Delete " + gone.length + " item" + (gone.length === 1 ? "" : "s") + "? This cannot be undone.\\n\\n" + names.join("\\n"))) return;
+  const res = await api("/items/delete", { method:"POST", body: JSON.stringify({ ids: gone.map(i => i.id) }) });
+  if (selId && picked.has(selId)) selId = null;
+  setPicking(false);
+  $("right").textContent = "";
+  $("right").append(el("p", { className:"muted", textContent:"Deleted " + res.deleted + " item" + (res.deleted === 1 ? "." : "s.") }));
+  await refresh();
+}));
 
 function renderList() {
-  const list = $("list"); list.textContent = "";
-  const f = filter.toLowerCase();
-  const shown = items.filter(i => !f || \`\${i.name} \${i.username||""} \${i.url||""}\`.toLowerCase().includes(f));
+  const list = $("list"), top = list.scrollTop; list.textContent = "";
+  const shown = shownItems();
   for (const i of shown) {
-    const row = el("div", { className: "row" + (i.id===selId ? " sel":"") });
-    row.append(el("div", { className:"n", textContent: i.name || "(unnamed)" }));
-    if (i.username) row.append(el("div", { className:"u", textContent: i.username }));
-    row.onclick = () => select(i.id);
+    const row = el("div", { className: "row" + (i.id===selId && !picked ? " sel":"") });
+    const text = el("div");
+    text.append(el("div", { className:"n", textContent: i.name || "(unnamed)" }));
+    if (i.username) text.append(el("div", { className:"u", textContent: i.username }));
+    if (picked) {
+      row.classList.add("pick");
+      const box = el("input", { type:"checkbox", checked: picked.has(i.id) });
+      row.append(box);
+      row.onclick = () => { box.checked = !box.checked; if (box.checked) picked.add(i.id); else picked.delete(i.id); updatePickBar(); };
+    } else row.onclick = () => select(i.id);
+    row.append(text);
     list.append(row);
   }
+  if (picked) { updatePickBar(); list.scrollTop = top; return; }
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"+ Add item", onclick:()=>showEdit(null) }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"⇪ Import passwords", onclick:showImport }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"🔗 Connect browser", onclick:guard(showConnect) }));
+  list.scrollTop = top;
   // never replace an open form: it may hold an unsaved generated password
   if (!shown.length && !items.length && !$("right").querySelector("input,textarea")) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
 }
