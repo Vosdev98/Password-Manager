@@ -30,6 +30,7 @@ import {
 import { resolveDek } from './session.js';
 import { generatePassword, generatePassphrase } from './generator.js';
 import { importItems } from './import.js';
+import { startBrowserLink, loadSyncConfig, saveSyncConfig } from './sync-server.js';
 import { b64, sessionTtl } from './util.js';
 
 // Floor for a master password created through the UI. The CLI only forbids an
@@ -61,6 +62,19 @@ export async function startServer(flags = {}) {
     }
   }, 15000);
   if (idleTimer.unref) idleTimer.unref();
+
+  // The hub for the Chrome extension runs only once the user has asked for it.
+  let linking = null;
+  state.browserLink = () => {
+    linking ??= startBrowserLink().catch((e) => {
+      linking = null; // allow another try
+      throw e;
+    });
+    return linking;
+  };
+  if (loadSyncConfig().browser) {
+    state.browserLink().catch((e) => process.stderr.write(`browser link: ${e.message}\n`));
+  }
 
   const handler = (req, res) => {
     if (!hostAllowed(req.headers.host)) {
@@ -206,6 +220,13 @@ async function handleApi(req, res, state) {
     return sendJson(res, 200, opts.passphrase ? generatePassphrase(opts) : generatePassword(opts));
   }
 
+  // Start the loopback hub and hand over the code to paste in the extension.
+  if (req.method === 'POST' && parts[1] === 'browser-link') {
+    const { code } = await state.browserLink();
+    saveSyncConfig({ ...loadSyncConfig(), browser: true });
+    return sendJson(res, 200, { code });
+  }
+
   if (req.method === 'POST' && parts[1] === 'import') {
     const body = await readBody(req);
     let parsed;
@@ -238,16 +259,16 @@ async function handleApi(req, res, state) {
       return item ? sendJson(res, 200, item) : sendJson(res, 404, { error: 'not found' });
     }
     if (req.method === 'POST' && !id) {
+      const body = await readBody(req); // before loadVault: a browser sync may land while we wait
       const vault = loadVault();
-      const body = await readBody(req);
       if (!body.name) return sendJson(res, 400, { error: 'name required' });
       const item = addItem(vault, dek, body);
       saveVault(vault);
       return sendJson(res, 201, item);
     }
     if (req.method === 'PUT' && id) {
-      const vault = loadVault();
       const body = await readBody(req);
+      const vault = loadVault();
       const item = updateItem(vault, dek, id, body);
       saveVault(vault);
       return sendJson(res, 200, item);
@@ -381,7 +402,7 @@ const TOKEN = "__PM_TOKEN__";
 const api = (path, opts={}) => fetch("/api"+path, {
   ...opts,
   headers: { "Content-Type":"application/json", "X-PM-Token":TOKEN, ...(opts.headers||{}) },
-}).then(async r => { const j = await r.json().catch(()=>({})); if(!r.ok) throw new Error(j.error||r.status); return j; });
+}).then(async r => { const j = await r.json().catch(()=>({})); if(!r.ok) { if (r.status===401 && j.error==="locked") autoLocked(); throw new Error(j.error||r.status); } return j; });
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props={}, kids=[]) => { const n=document.createElement(tag); Object.assign(n, props); for(const k of [].concat(kids)) if(k) n.append(k); return n; };
@@ -396,6 +417,13 @@ async function boot() {
 function only(id) { for (const s of ["setup","lock","app"]) $(s).classList.toggle("hide", s !== id); }
 function showSetup() { only("setup"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "first run"; $("newMaster").focus(); }
 function showLock() { only("lock"); $("lockBtn").classList.add("hide"); $("statusText").textContent = "locked"; $("master").focus(); }
+// The server auto-locks when idle, and the page only learns of it when a request
+// is refused. Say so and ask for the master password. The right-hand pane is
+// left alone on purpose: an unsaved form (which may hold a freshly generated
+// password already used on a site) is still there after unlocking.
+function autoLocked() { showLock(); $("lockErr").textContent = "Locked after inactivity. Unlock to carry on where you left off."; }
+// Click handlers run unattended, so without this a failure is invisible.
+const guard = (fn) => async () => { try { await fn(); } catch(e) { if (e.message !== "locked") alert("That did not work: " + e.message); } };
 function showApp() { only("app"); $("lockBtn").classList.remove("hide"); $("statusText").textContent = "unlocked · local only"; }
 
 async function doCreate() {
@@ -419,7 +447,7 @@ async function doUnlock() {
 }
 $("unlockBtn").addEventListener("click", doUnlock);
 $("master").addEventListener("keydown", e => { if (e.key === "Enter") doUnlock(); });
-$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; showLock(); });
+$("lockBtn").addEventListener("click", async () => { await api("/lock", { method:"POST" }); items=[]; selId=null; $("list").textContent=""; $("right").textContent=""; showLock(); });
 
 async function refresh() { items = await api("/items"); renderList(); }
 
@@ -436,7 +464,9 @@ function renderList() {
   }
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"+ Add item", onclick:()=>showEdit(null) }));
   list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"⇪ Import passwords", onclick:showImport }));
-  if (!shown.length && !items.length) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
+  list.append(el("div", { className:"row", style:"color:var(--acc);text-align:center", textContent:"🔗 Connect browser", onclick:guard(showConnect) }));
+  // never replace an open form: it may hold an unsaved generated password
+  if (!shown.length && !items.length && !$("right").querySelector("input,textarea")) $("right").innerHTML = '<p class="muted">Vault is empty — Add an item or Import your passwords.</p>';
 }
 
 async function select(id) { selId = id; renderList(); showItem(await api("/items/"+id)); }
@@ -461,9 +491,10 @@ function showItem(item) {
     field.append(el("label", { textContent:f }));
     const val = el("div", { className:"val" });
     if (f==="password" || f==="totp") {
-      const span = el("span", { className:"mono", textContent:"••••••••", dataset:{ shown:"0" } });
+      const span = el("span", { className:"mono", textContent:"••••••••" });
+      let shown = false;
       const eye = el("button", { textContent:"Reveal" });
-      eye.onclick = () => { const on = span.dataset.shown==="1"; span.textContent = on ? "••••••••" : item[f]; span.dataset.shown = on?"0":"1"; eye.textContent = on?"Reveal":"Hide"; };
+      eye.onclick = () => { shown = !shown; span.textContent = shown ? item[f] : "••••••••"; eye.textContent = shown ? "Hide" : "Reveal"; };
       val.append(span, eye, copyBtn(item[f]));
     } else val.append(el("span", { className:"mono", textContent:item[f] }), copyBtn(item[f]));
     field.append(val); r.append(field);
@@ -483,18 +514,18 @@ function showEdit(item) {
     if (f==="password") {
       const val = el("div", { className:"val" });
       const gen = el("button", { textContent:"Generate" });
-      gen.onclick = async () => { const g = await api("/generate", { method:"POST", body: JSON.stringify({ length:20 }) }); input.value = g.password; };
+      gen.onclick = guard(async () => { const g = await api("/generate", { method:"POST", body: JSON.stringify({ length:20 }) }); input.value = g.password; });
       val.append(input, gen); field.append(val);
     } else field.append(input);
     r.append(field);
   }
   const bar = el("div", { className:"bar" });
-  bar.append(el("button", { className:"primary", textContent:"Save", onclick: async () => {
+  bar.append(el("button", { className:"primary", textContent:"Save", onclick: guard(async () => {
     const body = {}; for (const f in inputs) body[f] = inputs[f].value;
     if (!body.name) { alert("name is required"); return; }
     if (isNew) { const it = await api("/items", { method:"POST", body: JSON.stringify(body) }); await refresh(); select(it.id); }
     else { await api("/items/"+item.id, { method:"PUT", body: JSON.stringify(body) }); await refresh(); select(item.id); }
-  }}));
+  })}));
   bar.append(el("button", { textContent:"Cancel", onclick: () => item.id ? select(item.id) : ($("right").textContent="") }));
   r.append(bar);
 }
@@ -521,6 +552,20 @@ function showImport() {
   tip.append(document.createTextNode("Chrome: "), el("span", { className:"mono", textContent:"chrome://password-manager/settings" }), document.createTextNode(" → Export passwords → save the CSV → choose it above."));
   r.append(tip);
 }
+
+async function showConnect() {
+  const { code } = await api("/browser-link", { method:"POST" });
+  selId = null; renderList();
+  const r = $("right"); r.textContent = "";
+  r.append(el("h2", { textContent:"Connect the Chrome extension", style:"margin:0 0 6px" }));
+  r.append(el("p", { className:"muted", textContent:"Copy this code, open the vault-pm extension in Chrome, choose Connect to desktop app and paste it. You only do this once." }));
+  const val = el("div", { className:"val" });
+  val.append(el("input", { type:"text", readOnly:true, value:code, className:"mono" }), copyBtn(code));
+  r.append(el("div", { className:"field" }, [val]));
+  r.append(el("p", { className:"muted", textContent:"The extension unlocks with this vault's master password. Changes sync both ways while this app is open. Keep the code private: it does not reveal passwords, but whoever has it can change or delete items from this PC." }));
+}
+// Pick up logins saved in Chrome when the user comes back to this window.
+window.addEventListener("focus", () => { if (!$("app").classList.contains("hide")) refresh().catch(()=>{}); });
 
 async function del(item) {
   if (!confirm('Delete "'+item.name+'"? This cannot be undone.')) return;

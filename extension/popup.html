@@ -26,7 +26,17 @@
     <input id="masterPw" type="password" placeholder="Master password" autocomplete="off" />
     <input id="masterPw2" type="password" placeholder="Confirm master password" autocomplete="off" hidden />
     <button id="unlockBtn" class="primary block">Unlock</button>
+    <button id="connectOpen" class="ghost block" hidden>Connect to desktop app</button>
     <p id="lockErr" class="err" hidden></p>
+  </section>
+
+  <!-- Connect to the desktop app -->
+  <section id="connectScreen" hidden>
+    <div class="toolbar"><button id="connectBack" class="ghost sm">‹ Back</button><span class="ttl">Connect to desktop app</span></div>
+    <p class="muted">In Vault PM on this PC, choose Connect browser, copy the code and paste it here.</p>
+    <input id="connectCode" type="password" placeholder="Connection code" autocomplete="off" />
+    <button id="connectBtn" class="primary block">Connect</button>
+    <p id="connectErr" class="err" hidden></p>
   </section>
 
   <!-- Unlocked / list screen -->

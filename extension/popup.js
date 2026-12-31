@@ -10,7 +10,7 @@ async function call(msg) {
   return r.data;
 }
 
-const SECTIONS = ['lockScreen', 'mainScreen', 'formScreen', 'auditScreen'];
+const SECTIONS = ['lockScreen', 'mainScreen', 'formScreen', 'auditScreen', 'connectScreen'];
 function show(id) {
   for (const s of SECTIONS) $(s).hidden = s !== id;
 }
@@ -24,9 +24,10 @@ init();
 async function init() {
   const st = await call({ type: 'status' });
   $('lockBtn').hidden = !st.unlocked;
+  $('connectOpen').hidden = st.unlocked || (await call({ type: 'syncStatus' })).connected;
   if (!st.hasVault) {
     createMode = true;
-    $('lockMsg').textContent = 'Create a master password for this browser vault. It can never be recovered.';
+    $('lockMsg').textContent = 'Already use Vault PM on this PC? Connect to it below. Otherwise create a separate vault for this browser; its master password can never be recovered.';
     $('masterPw2').hidden = false;
     $('unlockBtn').textContent = 'Create vault';
     show('lockScreen');
@@ -78,6 +79,11 @@ async function openMain() {
   allItems = (await call({ type: 'list' })).items;
   renderList($('search').value);
   show('mainScreen');
+  // Show what we have at once, then refresh if the desktop app has news.
+  if ((await call({ type: 'syncQuiet' })).synced) {
+    allItems = (await call({ type: 'list' })).items;
+    renderList($('search').value);
+  }
 }
 
 $('search').addEventListener('input', (e) => renderList(e.target.value));
@@ -233,25 +239,43 @@ $('genBtn').addEventListener('click', async () => {
 });
 
 // --- sync ------------------------------------------------------------------
-$('syncBtn').addEventListener('click', async () => {
+function openConnect() {
+  $('connectCode').value = '';
+  $('connectErr').hidden = true;
+  show('connectScreen');
+  $('connectCode').focus();
+}
+async function doConnect() {
+  $('connectErr').hidden = true;
   try {
-    let cfg = await call({ type: 'syncConfigGet' });
-    if (!cfg.url || !cfg.hasToken) {
-      const url = prompt('Sync hub URL (e.g. http://100.x.y.z:8720 or http://127.0.0.1:8720):', cfg.url || '');
-      if (!url) return;
-      const token = prompt('Sync token (from `pm sync-server` on your desktop):', '');
-      if (!token) return;
-      await call({ type: 'syncConfigSet', url, token });
-    }
+    await call({ type: 'connectDesktop', code: $('connectCode').value });
+    $('connectCode').value = '';
+    await init();
+  } catch (e) {
+    $('connectErr').textContent = e.message;
+    $('connectErr').hidden = false;
+  }
+}
+$('connectOpen').addEventListener('click', openConnect);
+$('connectBack').addEventListener('click', () => init());
+$('connectBtn').addEventListener('click', doConnect);
+$('connectCode').addEventListener('keydown', (e) => e.key === 'Enter' && doConnect());
+
+$('syncBtn').addEventListener('click', async () => {
+  if (!(await call({ type: 'syncStatus' })).connected) return openConnect();
+  try {
     $('syncBtn').textContent = 'Syncing…';
     const r = await call({ type: 'syncNow' });
-    $('syncBtn').textContent = 'Sync';
-    await openMain();
+    allItems = (await call({ type: 'list' })).items;
+    renderList($('search').value);
     $('search').placeholder = `synced — ${r.itemsAfter} item(s)`;
     setTimeout(() => ($('search').placeholder = 'Search…'), 2500);
   } catch (e) {
-    $('syncBtn').textContent = 'Sync';
+    // A refused code needs a fresh one; anything else is worth just reading.
+    if (/refused this code/.test(e.message)) openConnect();
     alert('Sync failed: ' + e.message);
+  } finally {
+    $('syncBtn').textContent = 'Sync';
   }
 });
 

@@ -10,6 +10,14 @@ The vault is **zero-knowledge encrypted**, and each item stores its `id` and `up
 
 So syncing is just: exchange encrypted vaults over Tailscale, then keep the newest version of each item.
 
+## Chrome extension on the same PC (no Tailscale, no terminal)
+
+In Vault PM choose **Connect browser**, copy the code, then in the extension choose **Connect to desktop app** and paste it. The extension takes a copy of the desktop vault (still encrypted) and unlocks with the same master password.
+
+- The desktop app hosts the sync hub on `127.0.0.1:8720` only, and only after you have used Connect browser once.
+- The extension syncs on unlock, after every change, when the popup opens, and once a minute while unlocked. With the desktop app closed it works from its own copy and catches up later.
+- A browser vault that already holds logins is never replaced.
+
 ## One-time bootstrap (do this first)
 
 All devices must share the **same vault lineage** — the same DEK, salt, and `wrappedKey`. If two devices each run `pm init`, they get *different* random DEKs and their encrypted items are mutually undecryptable.

@@ -55,9 +55,102 @@ async function lock() {
 chrome.alarms.onAlarm.addListener(async (a) => {
   if (a.name === 'autolock') {
     const got = await chrome.storage.session.get(SESSION);
-    if (got[SESSION] && Date.now() > got[SESSION].expiresAt) await lock();
+    if (!got[SESSION]) return;
+    if (Date.now() > got[SESSION].expiresAt) await lock();
+    else await quietSync(); // pick up passwords just made in the desktop app
   }
 });
+
+// --- desktop sync ----------------------------------------------------------
+// Everything that rewrites the stored vault runs one at a time. Without this, a
+// login saved while a sync is in flight would be overwritten by its reply.
+let queue = Promise.resolve();
+function serial(fn) {
+  const run = queue.then(fn);
+  queue = run.catch(() => {});
+  return run;
+}
+const WRITES = new Set([
+  'initVault', 'changePassword', 'add', 'update', 'delete', 'importVault',
+  'confirmPending', 'connectDesktop', 'syncNow',
+]);
+const SYNC_AFTER = new Set(['unlock', 'add', 'update', 'delete', 'confirmPending']);
+
+async function syncConfig() {
+  const got = await chrome.storage.local.get('pm_sync');
+  return got.pm_sync || {};
+}
+
+async function hubFetch(c, init = {}) {
+  let res;
+  try {
+    res = await fetch(c.url + '/vault', {
+      ...init,
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + c.token },
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    throw new Error('cannot reach the desktop app. Open Vault PM and try again');
+  }
+  if (res.status === 401) throw new Error('the desktop app refused this code. Copy a new one from Connect browser');
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || 'sync failed: HTTP ' + res.status);
+  }
+  return res.json();
+}
+
+async function syncNow() {
+  const c = await syncConfig();
+  if (!c.url || !c.token) throw new Error('connect to the desktop app first');
+  const local = await loadVault();
+  if (!local) throw new Error('no vault to sync');
+  const merged = await hubFetch(c, { method: 'POST', body: JSON.stringify(local) });
+  // Never overwrite our vault with a foreign lineage.
+  if (merged.vaultId !== local.vaultId) throw new Error('server returned a different vault lineage');
+  // Sync must never change how THIS device unlocks — keep our key material.
+  merged.kdf = local.kdf;
+  merged.wrappedKey = local.wrappedKey;
+  merged.keyUpdatedAt = local.keyUpdatedAt;
+  await chrome.storage.local.set({ pm_vault: merged });
+  return { itemsAfter: (merged.items || []).length };
+}
+
+// Best effort: the desktop app being closed must never get in the way.
+async function quietSync() {
+  const c = await syncConfig();
+  if (!c.url || !c.token) return false;
+  return serial(syncNow).then(() => true, () => false);
+}
+
+// Connecting makes this browser use the desktop vault. A browser vault created
+// separately has a different encryption key, so the two cannot be merged.
+// Return true to replace the browser's vault, or throw to stop.
+// Logins are never discarded: a browser vault that holds any is left alone.
+function mayReplaceBrowserVault(existing, desktop) {
+  if (!existing || existing.vaultId === desktop.vaultId) return true;
+  if (!existing.items.length) return true;
+  throw new Error(
+    `this browser has its own vault with ${existing.items.length} login(s). Nothing was changed; add them to the desktop app and delete them here first`
+  );
+}
+
+async function connectDesktop(code) {
+  const m = /^(https?:\/\/[^\s#/]+)\/?#(\S+)$/.exec(String(code || '').trim());
+  if (!m) throw new Error('that is not a connection code. Copy it from Connect browser in the desktop app');
+  const c = { url: m[1], token: m[2] };
+  const desktop = await hubFetch(c);
+  if (!desktop.vaultId || !desktop.wrappedKey || !desktop.kdf) throw new Error('the desktop app sent an invalid vault');
+  const existing = await loadVault();
+  const same = existing && existing.vaultId === desktop.vaultId;
+  if (!same && mayReplaceBrowserVault(existing, desktop)) {
+    await chrome.storage.local.set({ pm_vault: desktop });
+    await lock(); // the old key does not open this vault
+  }
+  await chrome.storage.local.set({ pm_sync: c });
+  if (same) await syncNow();
+  return { connected: true };
+}
 
 // --- message dispatch ------------------------------------------------------
 // Only these message types may come from a content script (which runs on every
@@ -75,8 +168,11 @@ function hostOf(sender) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  handle(msg, sender)
-    .then((data) => sendResponse({ ok: true, data }))
+  (WRITES.has(msg.type) ? serial(() => handle(msg, sender)) : handle(msg, sender))
+    .then((data) => {
+      sendResponse({ ok: true, data });
+      if (SYNC_AFTER.has(msg.type)) quietSync();
+    })
     .catch((e) => sendResponse({ ok: false, error: e.message || String(e) }));
   return true; // keep the channel open for the async response
 });
@@ -279,45 +375,20 @@ async function handle(msg, sender) {
       return { filled: true };
     }
 
-    // ---- sync over Tailscale (via the desktop hub) ----
-    case 'syncConfigGet': {
-      const got = await chrome.storage.local.get('pm_sync');
-      const c = got.pm_sync || {};
-      return { url: c.url || '', hasToken: !!c.token };
+    // ---- sync with the desktop app (or a hub over Tailscale) ----
+    case 'connectDesktop':
+      return connectDesktop(msg.code);
+
+    case 'syncStatus': {
+      const c = await syncConfig();
+      return { connected: !!(c.url && c.token) };
     }
 
-    case 'syncConfigSet': {
-      const got = await chrome.storage.local.get('pm_sync');
-      const c = got.pm_sync || {};
-      if (msg.url != null) c.url = String(msg.url).replace(/\/$/, '');
-      if (msg.token) c.token = String(msg.token);
-      await chrome.storage.local.set({ pm_sync: c });
-      return { saved: true };
-    }
+    case 'syncNow':
+      return syncNow();
 
-    case 'syncNow': {
-      const got = await chrome.storage.local.get('pm_sync');
-      const c = got.pm_sync || {};
-      if (!c.url || !c.token) throw new Error('set the sync server URL and token first');
-      const local = await loadVault();
-      if (!local) throw new Error('no vault to sync');
-      const res = await fetch(c.url + '/vault', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + c.token },
-        body: JSON.stringify(local),
-      });
-      if (!res.ok) throw new Error('sync failed: HTTP ' + res.status);
-      const merged = await res.json();
-      // Never overwrite our vault with a foreign lineage.
-      if (merged.vaultId && local.vaultId && merged.vaultId !== local.vaultId)
-        throw new Error('server returned a different vault lineage');
-      // Sync must never change how THIS device unlocks — keep our key material.
-      merged.kdf = local.kdf;
-      merged.wrappedKey = local.wrappedKey;
-      merged.keyUpdatedAt = local.keyUpdatedAt;
-      await chrome.storage.local.set({ pm_vault: merged });
-      return { itemsAfter: (merged.items || []).length };
-    }
+    case 'syncQuiet':
+      return { synced: await quietSync() };
 
     default:
       throw new Error('unknown message: ' + msg.type);
