@@ -9,6 +9,17 @@ session.json
 export-*.json
 sync.json
 
+# Password exports and vault copies under any name. JSON is opt-in: a new JSON
+# file has to be listed here on purpose before git will see it.
+*.csv
+*.json
+!package.json
+!package-lock.json
+!extension/manifest.json
+vault*.json*
+*password*.txt
+.env*
+
 # test/scratch artifacts
 .smoketest/
 .sync*/
